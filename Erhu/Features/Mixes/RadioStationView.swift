@@ -9,6 +9,7 @@ struct RadioStationView: View {
     @Environment(AppRouter.self) private var router
     @State private var plan: RadioPlan?
     @State private var loaded = false
+    @State private var feedRevision = 0
 
     var body: some View {
         ScrollView {
@@ -53,10 +54,13 @@ struct RadioStationView: View {
         .background { CollectionPageBackground() }
         .collectionArtworkTheme(RadioHeroSelection.paletteSource(plan: plan, library: library.songs, artists: library.artists), alwaysFollowArtwork: true)
         .navigationTitle("Radio station").navigationBarTitleDisplayMode(.inline)
-        .task(id: seed) {
+        .task(id: "\(seed.key)|\(feedRevision)") {
             let next = await mixes.radio(seed)
             guard !Task.isCancelled else { return }
             plan = next; loaded = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ServerMusicFeed.didChange)) { _ in
+            if plan == nil { feedRevision &+= 1 }
         }
     }
 }
@@ -64,6 +68,7 @@ struct RadioStationView: View {
 /// Home's radio stations: five of your top artists' stations, a new draw every few hours
 /// ([RadioRotation]); before the library has any, the featured albums' and favourite songs'.
 struct RadioStationShelf: View {
+    var serverSongs: [Song] = []
     @Environment(LibraryStore.self) private var library
     @Environment(AppRouter.self) private var router
     @State private var slot = RadioRotation.slot(hours: RadioRotation.radioHours)
@@ -112,7 +117,8 @@ struct RadioStationShelf: View {
             guard let cover = library.albumCoverSong[album.id] else { return nil }
             return Station(seed: .album(album.id), title: album.title, subtitle: String(localized: "Album radio"), cover: cover)
         }
-        let songs = (library.favorites.isEmpty ? Array(library.songs.prefix(3)) : Array(library.favorites.prefix(3))).map {
+        let candidates = library.songs.isEmpty ? serverSongs : (library.favorites.isEmpty ? library.songs : library.favorites)
+        let songs = candidates.prefix(3).map {
             Station(seed: .song($0.id), title: $0.title, subtitle: $0.artist + " · " + String(localized: "Song radio"), cover: $0)
         }
         return albums + songs

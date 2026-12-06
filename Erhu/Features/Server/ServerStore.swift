@@ -9,7 +9,10 @@ import Observation
 final class ServerStore {
     private(set) var accounts: [ServerAccount] = []
     var selectedId: UUID? {
-        didSet { UserDefaults.standard.set(selectedId?.uuidString, forKey: Keys.selected) }
+        didSet {
+            UserDefaults.standard.set(selectedId?.uuidString, forKey: Keys.selected)
+            if selectedId != oldValue { scheduleFeedUpdate() }
+        }
     }
     var quality: StreamQuality {
         didSet { UserDefaults.standard.set(quality.rawValue, forKey: Keys.quality) }
@@ -47,7 +50,7 @@ final class ServerStore {
         didSet { scheduleFeedUpdate() }
     }
     @ObservationIgnored private var catalogs: [UUID: ServerCatalogIndex] = [:]
-    @ObservationIgnored private var catalogTasks: [UUID: Task<Void, Never>] = [:]
+    private var catalogTasks: [UUID: Task<Void, Never>] = [:]
 
     @ObservationIgnored private var clients: [UUID: SubsonicClient] = [:]
     @ObservationIgnored private var downloadTask: Task<Void, Never>?
@@ -208,6 +211,7 @@ final class ServerStore {
 
     /// [account]'s catalog for search, if one has been loaded.
     func catalog(for accountId: UUID) -> ServerCatalogIndex? { catalogs[accountId] }
+    func isLoadingCatalog(for accountId: UUID) -> Bool { catalogTasks[accountId] != nil }
 
     /// Loads each server's saved catalog, and refreshes it from the server when it is older than
     /// [ServerCatalog.maxAge] (or missing). Not while a song streams straight from a server, and on

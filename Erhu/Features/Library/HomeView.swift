@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The Home destination: the Smart Playlists as a hero banner (whenever the library has songs),
-/// Featured Radio Stations, Featured Albums, recently played albums and playlists, then every track. The shelves scroll
+/// Featured Radio Stations, Featured Albums, recently played albums and playlists, then tracks. The shelves scroll
 /// away with the tracks; each shelf scrolls sideways on its own.
 struct HomeView: View {
     @State private var releases = ReleaseChecker.shared
@@ -11,14 +11,33 @@ struct HomeView: View {
     @Environment(PlayerController.self) private var player
     @Environment(LibraryActions.self) private var actions
     @Environment(AppRouter.self) private var router
+    @Environment(ServerStore.self) private var servers
+    @State private var serverHome: (account: UUID, content: ServerHomeContent, songs: [Song])?
+
+    private struct CatalogRequest: Equatable {
+        let account: UUID?
+        let version: Int
+        let quality: StreamQuality?
+        let songs: [Song]
+        let albums: [Album]
+        let recentAlbumIds: Set<String>
+        let day: Int64
+    }
 
     var body: some View {
-        let songs = library.songs
+        let account = servers.connectedAccount
+        let remote = serverHome.flatMap { $0.account == account?.id ? $0 : nil }
+        let request = CatalogRequest(
+            account: account?.id, version: servers.catalogVersion, quality: account.map { servers.streamQuality(for: $0) },
+            songs: library.songs, albums: library.albums,
+            recentAlbumIds: Set(servers.recentAlbums.filter { $0.accountId == account?.id }.compactMap(\.albumId)),
+            day: Int64(floor(Date().timeIntervalSince1970 / 86_400))
+        )
+        let songs = remote.map { library.songs + $0.songs } ?? library.songs
         let smart = mixes.mixes
         let visibleMixes = smart?.mixes.filter { vybeEnabled || ($0.kind != .yourSound && $0.kind != .aLittleDifferent) } ?? []
         let hasSongs = !songs.isEmpty
         let showsHero = hasSongs && (!visibleMixes.isEmpty || (vybeEnabled && smart?.needsMoreListening == true))
-        let hasShelves = hasSongs || !library.recentAlbums.isEmpty || !library.recentPlaylists.isEmpty
         let songActions = router.songActions(actions)
         let currentId = player.state.currentSong?.id
         LibraryRootScrollView {
@@ -37,34 +56,80 @@ struct HomeView: View {
                         .padding(.top, Spacing.xs)
                         .padding(.bottom, Spacing.lg)
                 }
-                if vybeEnabled { RadioStationShelf() }
-                shelves(showsRecentNote: hasSongs)
-                if hasShelves { SectionHeading(title: "Tracks") }
-                if songs.isEmpty {
-                    EmptyState(message: library.isScanning ? "Scanning your music…" : "No songs yet. Add music with the Files app, Wi-Fi Transfer or the + button.",
-                               systemImage: "house")
-                } else {
+                if vybeEnabled { RadioStationShelf(serverSongs: remote?.songs ?? []) }
+                shelves(serverAlbums: remote?.content.featuredAlbums ?? [], showsRecentNote: hasSongs && servers.recentAlbums.isEmpty)
+                if hasSongs {
+                    SectionHeading(title: "Tracks", onMore: remote?.content.hasMoreTracks == true ? { router.open(.allSongs) } : nil)
                     ForEach(Array(songs.enumerated()), id: \.element.id) { index, song in
                         TrackRow(song: song, isCurrent: song.id == currentId, actions: songActions) {
                             actions.play(songs, startIndex: index)
                         }
                     }
+                } else {
+                    emptyTracks(preparing: account.map { connected in
+                        (servers.catalog(for: connected.id) != nil && remote == nil) || servers.isLoadingCatalog(for: connected.id)
+                    } ?? false)
                 }
             }
             .padding(.bottom, Spacing.lg)
         }
         .tracksLibraryScrolling()
-        .refreshable { library.scan() }
+        .refreshable {
+            library.scan()
+            servers.chooseRoutes()
+            servers.refreshCatalogs(force: true)
+        }
+        .task(id: request) {
+            guard let account, let catalog = servers.catalog(for: account.id) else {
+                serverHome = nil
+                return
+            }
+            let content = await Task.detached(priority: .utility) {
+                ServerHomeContent(index: catalog, accountId: account.id, localAlbums: request.albums,
+                                  localSongs: request.songs, recentAlbumIds: request.recentAlbumIds, day: request.day)
+            }.value
+            guard !Task.isCancelled, servers.connectedAccount?.id == account.id,
+                  servers.catalogVersion == request.version else { return }
+            let streamed = servers.streamSongs(content.tracks, account: account).filter(\.isStream)
+            serverHome = (account.id, content, streamed)
+        }
         .onAppear { if router.section == .home { mixes.start() } }
         .onChange(of: router.section) { _, section in if section == .home { mixes.start() } }
     }
 
     @ViewBuilder
-    private func shelves(showsRecentNote: Bool) -> some View {
-        if !library.featuredAlbums.isEmpty {
+    private func emptyTracks(preparing: Bool) -> some View {
+        if preparing {
+            ProgressView("Loading…").frame(maxWidth: .infinity).padding(Spacing.lg)
+        } else if servers.selected != nil {
+            let connected = servers.connectedAccount != nil
+            EmptyState(message: connected ? "No songs found. Pull down to rescan." : "Server not connected",
+                       systemImage: connected ? "music.note" : "wifi.slash")
+        } else {
+            EmptyState(message: library.isScanning ? "Scanning your music…" : "No songs yet. Add music with the Files app, Wi-Fi Transfer or the + button.",
+                       systemImage: "house")
+        }
+    }
+
+    @ViewBuilder
+    private func shelves(serverAlbums: [AlbumGridItem], showsRecentNote: Bool) -> some View {
+        let local = library.featuredAlbums.map(AlbumGridItem.local)
+        let featured = local + serverAlbums.prefix(max(FeaturedAlbums.limit - local.count, 0))
+        if !featured.isEmpty {
             Shelf(title: "Featured Albums") {
-                ForEach(library.featuredAlbums) { album in
-                    AlbumTile(album: album) { router.open(.album(album.id)) }.frame(width: ArtworkSize.shelf)
+                ForEach(featured) { item in
+                    Group {
+                        switch item {
+                        case .local(let album):
+                            AlbumTile(album: album) { router.open(.album(album.id)) }
+                        case .server(let accountId, let album):
+                            ServerTile(accountId: accountId, title: album.name, subtitle: album.artist,
+                                       coverArt: album.coverArt, showsStreamBadge: true) {
+                                router.open(.serverAlbum(ServerRef(accountId: accountId, id: album.id, title: album.name)))
+                            }
+                        }
+                    }
+                    .frame(width: ArtworkSize.shelf)
                 }
             }
             .padding(.bottom, Spacing.lg)
@@ -95,6 +160,38 @@ struct HomeView: View {
             }
             .padding(.bottom, Spacing.lg)
         }
+    }
+}
+
+/// A lightweight selection from the same catalog index used by Albums and Songs.
+struct ServerHomeContent: Sendable {
+    static let trackLimit = 60
+    let featuredAlbums: [AlbumGridItem]
+    let tracks: [ServerSong]
+    let hasMoreTracks: Bool
+
+    init(index: ServerCatalogIndex, accountId: UUID, localAlbums: [Album], localSongs: [Song],
+         recentAlbumIds: Set<String>, day: Int64) {
+        let recent = Set(recentAlbumIds.compactMap { index.albumEntry($0)?.id })
+        let candidates = ServerLibraryMerge.albums(local: [], server: index.catalog.albums, accountId: accountId,
+                                                   sort: .title, searching: true, allLocal: localAlbums)
+        let ranked = candidates.compactMap { item -> (item: AlbumGridItem, tier: Int, rank: Int64, albumId: String)? in
+            guard case .server(_, let album) = item else { return nil }
+            let fuller = index.songCount(ofAlbum: album.id) >= 3
+            let tier = recent.contains(album.id) ? 2 : (fuller ? 0 : 1)
+            let seed = Int64(bitPattern: ServerStreamPaths.hash(album.id))
+            return (item, tier, FeaturedAlbums.dailyRank(seed, day), album.id)
+        }
+        featuredAlbums = ranked.sorted { ($0.tier, $0.rank, $0.albumId) < ($1.tier, $1.rank, $1.albumId) }
+            .prefix(FeaturedAlbums.limit).map(\.item)
+
+        let local = ServerLibraryMerge.SongKeys(localSongs)
+        let eligible = index.catalog.songs.lazy.filter {
+            $0.isVideo != true && !local.contains(title: $0.title, artist: $0.artist ?? "")
+        }
+        let preview = Array(eligible.prefix(Self.trackLimit + 1))
+        tracks = Array(preview.prefix(Self.trackLimit))
+        hasMoreTracks = preview.count > Self.trackLimit
     }
 }
 
