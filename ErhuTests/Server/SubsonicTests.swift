@@ -434,6 +434,42 @@ final class SubsonicTests: XCTestCase {
         XCTAssertEqual(catalog.albums, reloaded.albums)
     }
 
+    func testHomeUsesTheSavedCatalogWhenThereIsNoLocalMusic() throws {
+        let album = try XCTUnwrap(try decode(SubsonicFixtures.album).album)
+        let catalog = ServerCatalog(
+            albums: [.init(id: album.id, name: album.name, artist: album.artist, coverArt: album.coverArt, year: album.year)],
+            songs: album.song
+        )
+        let restored = try JSONDecoder().decode(ServerCatalog.self, from: JSONEncoder().encode(catalog))
+        let home = ServerHomeContent(index: ServerCatalogIndex(restored), accountId: account.id,
+                                     localAlbums: [], localSongs: [], recentAlbumIds: [], day: 42)
+        XCTAssertEqual(home.featuredAlbums.map(\.title), [album.name])
+        XCTAssertEqual(home.featuredAlbums.map(\.id), ["server:\(account.id.uuidString)/\(album.id)"])
+        XCTAssertEqual(home.tracks.map(\.id), album.song.map(\.id))
+        XCTAssertFalse(home.hasMoreTracks)
+    }
+
+    func testHomeKeepsTheServerPreviewBoundedAndSkipsLocalDuplicates() throws {
+        func remote(_ index: Int, isVideo: Bool = false) throws -> ServerSong {
+            let json = #"{"id":"s\#(index)","title":"Track \#(index)","artist":"Artist","isVideo":\#(isVideo)}"#
+            return try JSONDecoder().decode(ServerSong.self, from: Data(json.utf8))
+        }
+        let local = Song(id: 1, title: "Track 0", artist: "Artist", album: "Local Album", durationMs: 10_000, path: "track.flac")
+        let album = Album(id: 1, title: "Local Album", artist: "Artist", artistId: 1, songCount: 1, year: 2024)
+        let albums: [ServerCatalog.Album] = [
+            .init(id: "duplicate", name: album.title, artist: album.artist, coverArt: nil, year: album.year),
+            .init(id: "recent", name: "Recent Album", artist: "Artist", coverArt: nil, year: 2024),
+            .init(id: "other", name: "Another Album", artist: "Artist", coverArt: nil, year: 2024)
+        ]
+        let additional = try (0...ServerHomeContent.trackLimit).map { try remote($0) }
+        let catalog = ServerCatalog(albums: albums, songs: [try remote(-1, isVideo: true)] + additional + [try remote(100)])
+        let home = ServerHomeContent(index: ServerCatalogIndex(catalog), accountId: account.id,
+                                     localAlbums: [album], localSongs: [local], recentAlbumIds: ["recent"], day: 42)
+        XCTAssertEqual(home.featuredAlbums.map(\.title), ["Another Album", "Recent Album"])
+        XCTAssertEqual(home.tracks.map(\.id), (1...ServerHomeContent.trackLimit).map { "s\($0)" })
+        XCTAssertTrue(home.hasMoreTracks)
+    }
+
     @MainActor
     func testDirectStreamingCoversTheFormatsIOSCanPlayAndHasTheSongsAddress() throws {
         for ext in ["mp3", "flac", "m4a", "aac", "wav", "MP3"] { XCTAssertTrue(StreamPlayer.canStream(fileExtension: ext), ext) }
