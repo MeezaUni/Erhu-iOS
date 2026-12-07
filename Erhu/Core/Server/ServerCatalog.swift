@@ -100,14 +100,15 @@ extension ServerCatalog {
         return aliases
     }
 
-    /// [songs] without copies: the same title, artist and album, within two seconds of the same
-    /// length (a server with the same file twice). The first of each stays.
+    /// Audio tracks without copies: the same title, artist and album, within two seconds of the
+    /// same length. A video in an older catalog must never win over a matching audio track.
     static func uniqueSongs(_ songs: [ServerSong]) -> [ServerSong] {
         func key(_ song: ServerSong) -> String {
             [song.title, song.artist ?? "", song.album ?? ""].map(SearchNormalizer.normalize).joined(separator: "|")
         }
         var kept: [String: [Int]] = [:]
         return songs.filter { song in
+            guard song.isVideo != true else { return false }
             let k = key(song), length = song.duration ?? 0
             if kept[k]?.contains(where: { abs($0 - length) <= 2 }) == true { return false }
             kept[k, default: []].append(length)

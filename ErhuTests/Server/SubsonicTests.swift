@@ -451,7 +451,8 @@ final class SubsonicTests: XCTestCase {
 
     func testHomeKeepsTheServerPreviewBoundedAndSkipsLocalDuplicates() throws {
         func remote(_ index: Int, isVideo: Bool = false) throws -> ServerSong {
-            let json = #"{"id":"s\#(index)","title":"Track \#(index)","artist":"Artist","isVideo":\#(isVideo)}"#
+            let id = isVideo ? "video-\(index)" : "s\(index)"
+            let json = #"{"id":"\#(id)","title":"Track \#(index)","artist":"Artist","isVideo":\#(isVideo)}"#
             return try JSONDecoder().decode(ServerSong.self, from: Data(json.utf8))
         }
         let local = Song(id: 1, title: "Track 0", artist: "Artist", album: "Local Album", durationMs: 10_000, path: "track.flac")
@@ -462,7 +463,8 @@ final class SubsonicTests: XCTestCase {
             .init(id: "other", name: "Another Album", artist: "Artist", coverArt: nil, year: 2024)
         ]
         let additional = try (0...ServerHomeContent.trackLimit).map { try remote($0) }
-        let catalog = ServerCatalog(albums: albums, songs: [try remote(-1, isVideo: true)] + additional + [try remote(100)])
+        // An older saved catalog can list a video before the audio track with the same metadata.
+        let catalog = ServerCatalog(albums: albums, songs: [try remote(1, isVideo: true)] + additional + [try remote(100)])
         let home = ServerHomeContent(index: ServerCatalogIndex(catalog), accountId: account.id,
                                      localAlbums: [album], localSongs: [local], recentAlbumIds: ["recent"], day: 42)
         XCTAssertEqual(home.featuredAlbums.map(\.title), ["Another Album", "Recent Album"])
